@@ -1,0 +1,581 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <meta name="color-scheme" content="dark" />
+  <title>PhoneCam — Phone Camera</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <div class="phone-app">
+    <video id="localVideo" autoplay playsinline muted></video>
+
+    <div class="phone-overlay-top">
+      <span id="statusPill" class="pill warn"><span class="dot"></span><span id="statusText">Ready</span></span>
+      <span id="modeBadge" class="pill">WebRTC</span>
+    </div>
+
+    <div class="phone-overlay-bottom">
+      <div class="phone-row">
+        <select id="resSelect" class="select" aria-label="Resolution">
+          <option value="1280x720" selected>720p HD</option>
+          <option value="1920x1080">1080p FHD</option>
+          <option value="640x480">480p SD</option>
+        </select>
+        <select id="fpsSelect" class="select" aria-label="Frame rate">
+          <option value="30" selected>30 fps</option>
+          <option value="60">60 fps</option>
+          <option value="15">15 fps</option>
+        </select>
+        <button id="modeBtn" class="phone-btn" type="button" style="flex: 0 0 auto;">TCP Mode</button>
+      </div>
+      <div class="phone-row">
+        <button id="switchBtn" class="phone-btn" type="button">Flip Cam</button>
+        <button id="torchBtn" class="phone-btn" type="button" disabled>Torch</button>
+        <button id="micBtn" class="phone-btn" type="button">Mic Off</button>
+        <button id="dimBtn" class="phone-btn" type="button">Dim</button>
+        <button id="stopBtn" class="phone-btn danger" type="button">Stop</button>
+      </div>
+    </div>
+
+    <section id="startScreen" class="phone-start-screen">
+      <div class="brand-icon" style="width: 56px; height: 56px; border-radius: 16px;" aria-hidden="true">
+        <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M23 7l-7 5 7 5V7z"></path>
+          <rect x="1" y="5" width="15" height="14" rx="2" ry="2"></rect>
+        </svg>
+      </div>
+      <h1>PhoneCam</h1>
+      <p>Stream your Samsung Galaxy A14 5G camera live to your desktop over Wi-Fi. Defaults to the sharper rear camera.</p>
+      <div id="errorBanner" class="error-banner hidden" role="alert"></div>
+      <button id="startBtn" class="btn primary start-cta" type="button">Start Camera</button>
+    </section>
+
+    <div id="dimOverlay" class="dim-overlay" role="button" tabindex="0" aria-label="Tap to brighten screen">
+      <span>Camera is still streaming</span>
+      <small>Tap anywhere to wake screen</small>
+    </div>
+  </div>
+
+  <script>
+    (() => {
+      const qs = new URLSearchParams(location.search);
+      const urlToken = qs.get("token") || "";
+
+      const el = {
+        localVideo: document.getElementById("localVideo"),
+        statusPill: document.getElementById("statusPill"),
+        statusText: document.getElementById("statusText"),
+        modeBadge: document.getElementById("modeBadge"),
+        startScreen: document.getElementById("startScreen"),
+        startBtn: document.getElementById("startBtn"),
+        errorBanner: document.getElementById("errorBanner"),
+        resSelect: document.getElementById("resSelect"),
+        fpsSelect: document.getElementById("fpsSelect"),
+        modeBtn: document.getElementById("modeBtn"),
+        switchBtn: document.getElementById("switchBtn"),
+        torchBtn: document.getElementById("torchBtn"),
+        micBtn: document.getElementById("micBtn"),
+        dimBtn: document.getElementById("dimBtn"),
+        stopBtn: document.getElementById("stopBtn"),
+        dimOverlay: document.getElementById("dimOverlay"),
+      };
+
+      let ws = null;
+      let localStream = null;
+      let facing = "environment"; // Rear camera is sharper on Galaxy A14 5G
+      let resolution = "1280x720";
+      let fps = 30;
+      let micEnabled = false;
+      let torchOn = false;
+      let torchSupported = false;
+      let streamMode = "webrtc"; // "webrtc" or "mjpeg"
+      let running = false;
+      let wakeLock = null;
+      let peers = new Map(); // viewerId -> RTCPeerConnection
+      let viewerIds = new Set();
+      let webrtcFallbackTimer = null;
+      let mjpegTimer = null;
+      let mjpegBusy = false;
+      let canvas = document.createElement("canvas");
+      let ctx = canvas.getContext("2d");
+
+      function setStatus(state, text) {
+        el.statusPill.className = "pill " + state;
+        el.statusText.textContent = text;
+      }
+
+      function showError(msg) {
+        el.errorBanner.textContent = msg;
+        el.errorBanner.classList.remove("hidden");
+      }
+
+      function hideError() {
+        el.errorBanner.classList.add("hidden");
+      }
+
+      function checkSecureContext() {
+        if (!window.isSecureContext && location.hostname !== "localhost" && location.hostname !== "127.0.0.1") {
+          const httpsUrl = `https://${location.host}${location.pathname}${location.search}`;
+          showError(
+            `Camera blocked on plain HTTP. Open ${httpsUrl} instead, then tap Advanced → Proceed.`
+          );
+          return false;
+        }
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+          showError("This browser does not support live camera access. Please use Chrome on Android.");
+          return false;
+        }
+        return true;
+      }
+
+      async function requestWakeLock() {
+        if (!("wakeLock" in navigator)) return;
+        try {
+          wakeLock = await navigator.wakeLock.request("screen");
+        } catch (_) {}
+      }
+
+      function releaseWakeLock() {
+        if (wakeLock) {
+          wakeLock.release().catch(() => {});
+          wakeLock = null;
+        }
+      }
+
+      function sendJson(obj) {
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify(obj));
+        }
+      }
+
+      function sendStatus() {
+        sendJson({
+          type: "status",
+          status: {
+            facing,
+            resolution,
+            fps,
+            micEnabled,
+            torchOn,
+            torchSupported,
+            mode: streamMode,
+          },
+        });
+      }
+
+      function updateTorchSupport() {
+        const track = localStream?.getVideoTracks()[0];
+        if (!track || typeof track.getCapabilities !== "function") {
+          torchSupported = false;
+        } else {
+          const caps = track.getCapabilities();
+          torchSupported = Boolean(caps && caps.torch);
+        }
+        el.torchBtn.disabled = !torchSupported;
+        if (!torchSupported) {
+          torchOn = false;
+          el.torchBtn.classList.remove("active");
+        }
+      }
+
+      async function setTorch(nextState) {
+        const track = localStream?.getVideoTracks()[0];
+        if (!track || !torchSupported) return;
+        try {
+          await track.applyConstraints({ advanced: [{ torch: nextState }] });
+          torchOn = nextState;
+          el.torchBtn.classList.toggle("active", torchOn);
+          sendStatus();
+        } catch (_) {
+          torchSupported = false;
+          el.torchBtn.disabled = true;
+        }
+      }
+
+      async function openCamera() {
+        const [w, h] = resolution.split("x").map(Number);
+        const videoConstraints = {
+          facingMode: { ideal: facing },
+          width: { ideal: w },
+          height: { ideal: h },
+          frameRate: { ideal: fps, max: 60 },
+        };
+
+        const oldStream = localStream;
+        const newStream = await navigator.mediaDevices.getUserMedia({
+          video: videoConstraints,
+          audio: micEnabled
+            ? { echoCancellation: true, noiseSuppression: true, autoGainControl: true }
+            : false,
+        });
+
+        localStream = newStream;
+        el.localVideo.srcObject = newStream;
+        el.localVideo.classList.toggle("mirror", facing === "user");
+        updateTorchSupport();
+
+        // Seamlessly swap tracks in any active WebRTC peers.
+        const newVideoTrack = newStream.getVideoTracks()[0];
+        const newAudioTrack = newStream.getAudioTracks()[0] || null;
+        for (const [vid, pc] of peers.entries()) {
+          const vSender = pc.getSenders().find((s) => s.track && s.track.kind === "video");
+          if (vSender && newVideoTrack) {
+            await vSender.replaceTrack(newVideoTrack);
+          }
+          const aSender = pc.getSenders().find((s) => s.track && s.track.kind === "audio");
+          if (newAudioTrack && aSender) {
+            await aSender.replaceTrack(newAudioTrack);
+          } else if (newAudioTrack && !aSender) {
+            pc.addTrack(newAudioTrack, newStream);
+            renegotiatePeer(vid, pc);
+          }
+        }
+
+        if (oldStream) {
+          oldStream.getTracks().forEach((t) => t.stop());
+        }
+        sendStatus();
+      }
+
+      async function renegotiatePeer(viewerId, pc) {
+        try {
+          const offer = await pc.createOffer();
+          await pc.setLocalDescription(offer);
+          sendJson({ type: "offer", target: viewerId, sdp: pc.localDescription });
+        } catch (err) {
+          console.error("Renegotiate error:", err);
+        }
+      }
+
+      function closeAllPeers() {
+        clearTimeout(webrtcFallbackTimer);
+        for (const pc of peers.values()) {
+          try {
+            pc.close();
+          } catch (_) {}
+        }
+        peers.clear();
+      }
+
+      function stopMjpeg() {
+        if (mjpegTimer) {
+          clearInterval(mjpegTimer);
+          mjpegTimer = null;
+        }
+        mjpegBusy = false;
+      }
+
+      function startMjpeg() {
+        stopMjpeg();
+        closeAllPeers();
+        streamMode = "mjpeg";
+        el.modeBadge.textContent = "TCP Fallback";
+        el.modeBtn.textContent = "WebRTC Mode";
+        el.modeBtn.classList.add("active");
+        sendJson({ type: "mode", mode: "mjpeg" });
+        sendStatus();
+
+        const intervalMs = Math.max(40, Math.round(1000 / Math.min(fps, 24)));
+        mjpegTimer = setInterval(() => {
+          if (!running || !ws || ws.readyState !== WebSocket.OPEN || mjpegBusy) return;
+          if (!el.localVideo.videoWidth) return;
+          // Guard against slow Wi-Fi backpressure.
+          if (ws.bufferedAmount > 256 * 1024) return;
+          mjpegBusy = true;
+
+          const targetW = Math.min(el.localVideo.videoWidth, 960);
+          const scale = targetW / el.localVideo.videoWidth;
+          canvas.width = targetW;
+          canvas.height = Math.round(el.localVideo.videoHeight * scale);
+          ctx.drawImage(el.localVideo, 0, 0, canvas.width, canvas.height);
+
+          canvas.toBlob(
+            async (blob) => {
+              try {
+                if (blob && ws && ws.readyState === WebSocket.OPEN) {
+                  ws.send(await blob.arrayBuffer());
+                }
+              } finally {
+                mjpegBusy = false;
+              }
+            },
+            "image/jpeg",
+            0.72
+          );
+        }, intervalMs);
+
+        setStatus("ok", "Streaming (TCP)");
+      }
+
+      async function callViewer(viewerId) {
+        if (!running || !localStream || streamMode !== "webrtc") return;
+        if (peers.has(viewerId)) {
+          try {
+            peers.get(viewerId).close();
+          } catch (_) {}
+        }
+
+        const pc = new RTCPeerConnection({
+          iceServers: [{ urls: "stun:stun.l.google.com:19302" }],
+        });
+        peers.set(viewerId, pc);
+
+        for (const track of localStream.getTracks()) {
+          pc.addTrack(track, localStream);
+        }
+
+        pc.onicecandidate = (ev) => {
+          if (ev.candidate) {
+            sendJson({ type: "ice", target: viewerId, candidate: ev.candidate });
+          }
+        };
+
+        pc.onconnectionstatechange = () => {
+          if (pc.connectionState === "connected") {
+            clearTimeout(webrtcFallbackTimer);
+            setStatus("ok", "Streaming Live");
+          } else if (pc.connectionState === "failed") {
+            console.warn("WebRTC failed, switching to TCP JPEG fallback");
+            startMjpeg();
+          }
+        };
+
+        // Auto-fallback to TCP JPEG if strict Wi-Fi blocks UDP WebRTC.
+        clearTimeout(webrtcFallbackTimer);
+        webrtcFallbackTimer = setTimeout(() => {
+          const stillWaiting = [...peers.values()].some(
+            (p) => p.connectionState !== "connected"
+          );
+          if (running && streamMode === "webrtc" && viewerIds.size > 0 && stillWaiting) {
+            startMjpeg();
+          }
+        }, 5500);
+
+        await renegotiatePeer(viewerId, pc);
+      }
+
+      function switchToWebRTC() {
+        stopMjpeg();
+        streamMode = "webrtc";
+        el.modeBadge.textContent = "WebRTC";
+        el.modeBtn.textContent = "TCP Mode";
+        el.modeBtn.classList.remove("active");
+        sendJson({ type: "mode", mode: "webrtc" });
+        sendStatus();
+        for (const vid of viewerIds) {
+          callViewer(vid);
+        }
+        if (viewerIds.size === 0) {
+          setStatus("warn", "Waiting for desktop");
+        }
+      }
+
+      function connectWs() {
+        const proto = location.protocol === "https:" ? "wss:" : "ws:";
+        const tParam = urlToken ? `&token=${encodeURIComponent(urlToken)}` : "";
+        ws = new WebSocket(`${proto}//${location.host}/ws?role=phone${tParam}`);
+
+        ws.onopen = () => {
+          setStatus("warn", "Waiting for desktop");
+          sendStatus();
+        };
+
+        ws.onmessage = async (ev) => {
+          let data;
+          try {
+            data = JSON.parse(ev.data);
+          } catch (_) {
+            return;
+          }
+
+          switch (data.type) {
+            case "welcome":
+              viewerIds = new Set(data.viewer_ids || []);
+              sendStatus();
+              if (streamMode === "webrtc") {
+                for (const vid of viewerIds) {
+                  await callViewer(vid);
+                }
+              }
+              if (viewerIds.size === 0) {
+                setStatus("warn", "Open viewer on PC");
+              }
+              break;
+            case "viewer_joined":
+              viewerIds.add(data.viewer_id);
+              if (streamMode === "webrtc") {
+                await callViewer(data.viewer_id);
+              } else {
+                sendJson({ type: "mode", mode: "mjpeg" });
+                setStatus("ok", "Streaming (TCP)");
+              }
+              break;
+            case "viewer_left":
+              viewerIds.delete(data.viewer_id);
+              if (peers.has(data.viewer_id)) {
+                peers.get(data.viewer_id).close();
+                peers.delete(data.viewer_id);
+              }
+              if (viewerIds.size === 0) {
+                setStatus("warn", "Open viewer on PC");
+              }
+              break;
+            case "answer": {
+              const pc = peers.get(data.from);
+              if (pc && data.sdp) {
+                try {
+                  await pc.setRemoteDescription(new RTCSessionDescription(data.sdp));
+                } catch (_) {}
+              }
+              break;
+            }
+            case "ice": {
+              const pc = peers.get(data.from);
+              if (pc && data.candidate) {
+                try {
+                  await pc.addIceCandidate(new RTCIceCandidate(data.candidate));
+                } catch (_) {}
+              }
+              break;
+            }
+            case "cmd":
+              await handleRemoteCommand(data.cmd, data.value, data.from);
+              break;
+            case "replaced":
+              stopAll();
+              showError(data.message || "Session replaced by another phone.");
+              break;
+          }
+        };
+
+        ws.onclose = () => {
+          if (running) {
+            setStatus("danger", "Reconnecting...");
+            setTimeout(connectWs, 2000);
+          }
+        };
+      }
+
+      async function handleRemoteCommand(cmd, value, fromId) {
+        if (cmd === "switch_camera") {
+          facing = facing === "environment" ? "user" : "environment";
+          await openCamera();
+        } else if (cmd === "set_resolution" && value) {
+          resolution = value;
+          el.resSelect.value = value;
+          await openCamera();
+        } else if (cmd === "set_fps" && value) {
+          fps = Number(value) || 30;
+          el.fpsSelect.value = String(fps);
+          await openCamera();
+        } else if (cmd === "toggle_torch") {
+          await setTorch(!torchOn);
+        } else if (cmd === "toggle_mic") {
+          micEnabled = typeof value === "boolean" ? value : !micEnabled;
+          el.micBtn.textContent = micEnabled ? "Mic On" : "Mic Off";
+          el.micBtn.classList.toggle("active", micEnabled);
+          await openCamera();
+        } else if (cmd === "set_mode") {
+          if (value === "mjpeg") startMjpeg();
+          else switchToWebRTC();
+        } else if (cmd === "request_offer" && fromId) {
+          viewerIds.add(fromId);
+          if (streamMode === "webrtc") await callViewer(fromId);
+          else sendJson({ type: "mode", mode: "mjpeg" });
+        }
+      }
+
+      async function startAll() {
+        hideError();
+        if (!checkSecureContext()) return;
+        try {
+          el.startBtn.disabled = true;
+          await openCamera();
+          running = true;
+          el.startScreen.classList.add("hidden");
+          await requestWakeLock();
+          connectWs();
+        } catch (err) {
+          showError(`Could not start camera: ${err.message || err.name}`);
+        } finally {
+          el.startBtn.disabled = false;
+        }
+      }
+
+      function stopAll() {
+        running = false;
+        stopMjpeg();
+        closeAllPeers();
+        releaseWakeLock();
+        if (ws) {
+          try {
+            ws.close();
+          } catch (_) {}
+          ws = null;
+        }
+        if (localStream) {
+          localStream.getTracks().forEach((t) => t.stop());
+          localStream = null;
+        }
+        el.localVideo.srcObject = null;
+        el.dimOverlay.classList.remove("active");
+        el.startScreen.classList.remove("hidden");
+        setStatus("warn", "Stopped");
+      }
+
+      // Controls
+      el.startBtn.addEventListener("click", startAll);
+      el.stopBtn.addEventListener("click", stopAll);
+
+      el.switchBtn.addEventListener("click", async () => {
+        facing = facing === "environment" ? "user" : "environment";
+        try {
+          await openCamera();
+        } catch (err) {
+          setStatus("danger", "Camera switch failed");
+        }
+      });
+
+      el.resSelect.addEventListener("change", async () => {
+        resolution = el.resSelect.value;
+        if (running) await openCamera();
+      });
+
+      el.fpsSelect.addEventListener("change", async () => {
+        fps = Number(el.fpsSelect.value) || 30;
+        if (running) {
+          if (streamMode === "mjpeg") startMjpeg();
+          else await openCamera();
+        }
+      });
+
+      el.torchBtn.addEventListener("click", () => setTorch(!torchOn));
+
+      el.micBtn.addEventListener("click", async () => {
+        micEnabled = !micEnabled;
+        el.micBtn.textContent = micEnabled ? "Mic On" : "Mic Off";
+        el.micBtn.classList.toggle("active", micEnabled);
+        if (running) await openCamera();
+      });
+
+      el.modeBtn.addEventListener("click", () => {
+        if (streamMode === "webrtc") startMjpeg();
+        else switchToWebRTC();
+      });
+
+      el.dimBtn.addEventListener("click", () => el.dimOverlay.classList.add("active"));
+      el.dimOverlay.addEventListener("click", () => el.dimOverlay.classList.remove("active"));
+
+      document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState === "visible" && running) {
+          requestWakeLock();
+        }
+      });
+
+      checkSecureContext();
+    })();
+  </script>
+</body>
+</html>
